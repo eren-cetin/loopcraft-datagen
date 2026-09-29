@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import traceback
 from pathlib import Path
@@ -19,12 +21,13 @@ def collect_episode(
     env,
     num_frames: int,
     split: Literal["train", "test"],
+    **selection,
 ) -> tuple[list[Image.Image, Float[np.ndarray, " channel"]]]:
     frames = []
     actions = []
     fn = {
         "train": make_trajectory,
-        "test": make_low_chamfer_trajectory,
+        "test": lambda n: make_low_chamfer_trajectory(n, **selection),
     }[split]
     for action_name in fn(num_frames):
         action = ACTIONS[action_name]
@@ -76,6 +79,51 @@ def collect_episode(
     help="Which trajectory generator to use.",
 )
 @click.option(
+    "--chamfer-window",
+    type=int,
+    default=None,
+    help="--split test only: score the loop-back selection on planned positions "
+    "[256, window) instead of the whole tail, e.g. 1024 to match the released test "
+    "set's selection when --num-frames is larger.",
+)
+@click.option(
+    "--min-drift",
+    type=float,
+    default=None,
+    help="--split test only: keep only candidate walks whose scored tail gets at least this "
+    "many blocks from the context before ranking by Chamfer distance.",
+)
+@click.option(
+    "--touch-every",
+    type=int,
+    default=None,
+    help="--split test only: keep only candidate walks where every stretch of this many "
+    "scored-tail frames comes within --touch-radius blocks of the context, e.g. 512.",
+)
+@click.option(
+    "--touch-radius",
+    type=float,
+    default=4.0,
+    show_default=True,
+    help="--split test only: blocks from the context that count as a revisit for --touch-every.",
+)
+@click.option(
+    "--num-candidates",
+    type=int,
+    default=100,
+    show_default=True,
+    help="--split test only: random walks sampled per episode before selection; raise it "
+    "with --touch-every, which few walks pass.",
+)
+@click.option(
+    "--max-retries",
+    type=int,
+    default=3,
+    show_default=True,
+    help="Attempts per episode before it is skipped. A failed attempt (the agent died and "
+    "the mission ended, or the Minecraft instance did not come up) restarts the environment.",
+)
+@click.option(
     "--num-workers",
     type=int,
     default=1,
@@ -95,6 +143,12 @@ def main(
     num_examples: int,
     num_frames: int,
     split: Literal["train", "test"],
+    chamfer_window: int | None,
+    min_drift: float | None,
+    touch_every: int | None,
+    touch_radius: float,
+    num_candidates: int,
+    max_retries: int,
     num_workers: int,
     worker_id: int,
 ) -> None:
@@ -110,7 +164,16 @@ def main(
         print(f"Resetting environment took {time() - start:.2f} seconds ({key}).")
         start = time()
         try:
-            frames, actions = collect_episode(env, num_frames, split)
+            frames, actions = collect_episode(
+                env,
+                num_frames,
+                split,
+                window=chamfer_window,
+                min_drift=min_drift,
+                touch_every=touch_every,
+                touch_radius=touch_radius,
+                num_samples=num_candidates,
+            )
         except Exception as e:
             traceback.print_exc()
             print(e)
@@ -154,7 +217,21 @@ def main(
             print(f"Skipping {key} (already generated).")
             continue
 
-        task_fn(key)
+        # An episode can fail (the agent dies, or the Minecraft instance does not come up);
+        # restart the environment and retry the key.
+        for attempt in range(max_retries):
+            try:
+                task_fn(key)
+                break
+            except Exception:
+                print(f"Episode {key} failed (attempt {attempt + 1}/{max_retries}); restarting the environment.")
+                try:
+                    env.close()
+                except Exception:
+                    pass
+                env = gym.make("SimpleExplore-v0")
+        else:
+            print(f"Giving up on {key} after {max_retries} attempts.")
 
 
 if __name__ == "__main__":

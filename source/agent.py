@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import itertools
 from typing import Literal
 
@@ -30,6 +32,10 @@ def random_walk():
         for action in bundle:
             for _ in range(9):
                 yield action
+
+
+# Blocks travelled per turtle unit (one forward action), measured on the released test episodes.
+TURTLE_TO_BLOCKS = 0.171
 
 
 def make_trajectory(length: int) -> list[ActionName]:
@@ -73,20 +79,57 @@ def make_low_chamfer_trajectory(
     top_p: float = 0.1,
     cutoff: int = 256,
     num_samples: int = 100,
+    window: int | None = None,
+    min_drift: float | None = None,
+    touch_every: int | None = None,
+    touch_radius: float = 4.0,
 ) -> list[ActionName]:
-    """Sample trajectories and return one with low self-overlap chamfer distance."""
+    """Sample trajectories and return one with low self-overlap chamfer distance.
+
+    The top ``top_p`` is taken among the candidates that pass the optional filters below;
+    a filter that no candidate passes is ignored. ``touch_every`` rejects most random
+    walks, so raise ``num_samples`` with it.
+
+    Args:
+        window: End of the scored tail ``[cutoff, window)``; None scores the whole tail.
+            ``window=1024`` matches the released test set's selection at longer ``length``.
+        min_drift: Keep candidates whose tail gets at least this many blocks from the
+            context.
+        touch_every: Keep candidates whose tail returns within ``touch_radius`` blocks of
+            the context at least once every this many frames.
+        touch_radius: Revisit radius in blocks.
+    """
     trajectories: list[list[ActionName]] = [
         make_trajectory(length) for _ in range(num_samples)
     ]
     distances: list[float] = []
+    tail_dists: list[np.ndarray] = []  # per tail frame, blocks to the nearest context point
     for traj in trajectories:
         positions = simulate_turtle(traj)
         before_cutoff = positions[:cutoff]
-        after_cutoff = positions[cutoff:]
+        after_cutoff = positions[cutoff:window]
         distances.append(chamfer_distance(before_cutoff, after_cutoff))
+        diff = after_cutoff[:, None, :] - before_cutoff[None, :, :]
+        tail_dists.append(np.sqrt(np.sum(diff * diff, axis=-1).min(axis=1)) * TURTLE_TO_BLOCKS)
 
-    order = np.argsort(distances)
-    keep_count = max(1, int(np.ceil(top_p * num_samples)))
+    candidates = np.arange(num_samples)
+    if min_drift is not None:
+        far = candidates[[tail_dists[i].max() >= min_drift for i in candidates]]
+        if len(far) > 0:
+            candidates = far
+
+    if touch_every is not None:
+        touching = candidates[
+            [
+                all(d[a : a + touch_every].min() < touch_radius for a in range(0, len(d), touch_every))
+                for d in (tail_dists[i] for i in candidates)
+            ]
+        ]
+        if len(touching) > 0:
+            candidates = touching
+
+    order = candidates[np.argsort(np.asarray(distances)[candidates])]
+    keep_count = max(1, int(np.ceil(top_p * len(candidates))))
     top_indices = order[:keep_count]
     chosen = int(np.random.choice(top_indices))
     return trajectories[chosen]
